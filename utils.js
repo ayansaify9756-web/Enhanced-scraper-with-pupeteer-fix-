@@ -1,10 +1,10 @@
-const axios = require('axios');
+import axios from 'axios';
 
 // Helper function to introduce a random delay
-const randomDelay = (min, max) => new Promise(resolve => setTimeout(resolve, Math.random() * (max - min) + min));
+export const randomDelay = (min, max) => new Promise(resolve => setTimeout(resolve, Math.random() * (max - min) + min));
 
 // Function to generate a grid of lat/lon points. Radius is in meters.
-const generateGrid = (lat, lon, radius, points) => {
+export const generateGrid = (lat, lon, radius, points) => {
   const grid = [];
   const R = 6378137; // Earth’s radius in meters
   const d = radius;
@@ -26,7 +26,7 @@ const generateGrid = (lat, lon, radius, points) => {
 
 // --- Proxy Management ---
 let proxyIndex = 0;
-const getNextProxy = (proxies) => {
+export const getNextProxy = (proxies) => {
   if (!proxies || proxies.length === 0) return null;
   const proxy = proxies[proxyIndex];
   proxyIndex = (proxyIndex + 1) % proxies.length;
@@ -34,7 +34,7 @@ const getNextProxy = (proxies) => {
 };
 
 // --- API Request with Retry ---
-const axiosWithRetry = async (config, { retries = 3, backoff = 1000, proxies = [] }) => {
+export const axiosWithRetry = async (config, { retries = 3, backoff = 1000, proxies = [] }) => {
   let lastError;
   for (let i = 0; i < retries; i++) {
     try {
@@ -68,12 +68,4 @@ const axiosWithRetry = async (config, { retries = 3, backoff = 1000, proxies = [
     }
   }
   throw lastError;
-};
-
-
-module.exports = {
-  randomDelay,
-  generateGrid,
-  getNextProxy,
-  axiosWithRetry
 };
