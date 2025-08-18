@@ -1,3 +1,27 @@
+/**
+ * @file Smart Google Maps Scraper
+ * @description This file contains the core logic for a scalable and robust Google Maps scraper.
+ *
+ * ARCHITECTURE:
+ * 1. Express Server: A simple Express server is set up to expose a `/scrape` endpoint.
+ * 2. Configuration: All settings are managed via environment variables in a `.env` file, loaded by `dotenv`.
+ * 3. Utility Functions: Helper functions for grid generation, proxy management, and API retries are in `utils.js`.
+ * 4. Main Scrape Logic (`runScrape`):
+ *    - Takes a city, keyword, and other parameters.
+ *    - Converts the city to coordinates using the Geocoding API.
+ *    - If enabled, generates a grid of search points to cover a large area.
+ *    - Performs a Google Places 'Nearby Search' for each point, handling pagination.
+ *    - De-duplicates all found places by their `place_id`.
+ *    - Performs 'Place Details' lookups for each unique place.
+ *    - If enabled, performs fallback scraping using Puppeteer.
+ * 5. Fallback Scraping (`buildEnrichment` and helper functions):
+ *    - To improve performance, a single Puppeteer browser is launched for the entire job.
+ *    - To prevent resource exhaustion, scraping tasks are processed in concurrent batches.
+ *    - If a business has a website, it's scraped for emails, phones, and social media.
+ *    - If not, the Google Maps profile is scraped for social media and recent posts.
+ * 6. Logging: All major actions and errors are logged to `server.log`.
+ */
+
 import express from "express";
 import puppeteer from "puppeteer";
 import dotenv from "dotenv";
@@ -23,6 +47,7 @@ const {
   GRID_POINTS = 8,
   FALLBACK_SCRAPING_ENABLED = "true",
   MAX_CONCURRENT_SESSIONS = 5,
+  MAX_CONCURRENT_SCRAPES = 5,
   PUPPETEER_EXECUTABLE_PATH,
 } = process.env;
 
@@ -108,10 +133,7 @@ const scrapeMapsProfile = async (browser, mapsUrl) => {
       const socials = ["facebook.com", "instagram.com", "twitter.com", "x.com", "linkedin.com", "youtube.com"];
       const links = Array.from(document.querySelectorAll("a[href]")).map(a => a.href).filter(href => socials.some(s => href.includes(s)));
       const social_links = Array.from(new Set(links));
-
-      // Scrape "Updates" or "Posts" section
       const posts = [];
-      // This selector is a guess and may need adjustment. It looks for sections with an aria-label of "Updates from customers" or similar.
       const updates_section = document.querySelector('div[aria-label*="Updates"]');
       if (updates_section) {
         const post_elements = updates_section.querySelectorAll('div[jsaction*="click:"]');
@@ -144,39 +166,31 @@ const buildEnrichment = async (browser, {
   if (!fallbackScrapingEnabled || !browser) return {
     empty: true
   };
-
   let enrichment = {};
   const errors = [];
-
   if (website) {
     log(`Scraping website: ${website}`);
     const siteData = await scrapeWebsite(browser, website);
-    if (siteData.error) {
-      errors.push({
-        source: "website",
-        message: siteData.error
-      });
-    }
+    if (siteData.error) errors.push({
+      source: "website",
+      message: siteData.error
+    });
     enrichment = { ...siteData
     };
   } else if (mapsUrl) {
     log(`No website found, scraping maps profile: ${mapsUrl}`);
     const mapsData = await scrapeMapsProfile(browser, mapsUrl);
-    if (mapsData.error) {
-      errors.push({
-        source: "maps_profile",
-        message: mapsData.error
-      });
-    }
+    if (mapsData.error) errors.push({
+      source: "maps_profile",
+      message: mapsData.error
+    });
     enrichment = { ...mapsData
     };
   }
-
   enrichment.errors = errors;
-  if (Object.keys(enrichment).length <= 1) enrichment.empty = true; // only contains "errors" key
+  if (Object.keys(enrichment).length <= 1) enrichment.empty = true;
   return enrichment;
 };
-
 
 // --- GOOGLE API HELPERS ---
 const getCityCoordinates = async (city) => {
@@ -210,7 +224,7 @@ const getPlaceDetails = async (place_id) => {
   return response.data.result;
 };
 
-// --- MAIN SCRAPER LOGIC (MODIFIED) ---
+// --- MAIN SCRAPER LOGIC (MODIFIED WITH BATCHING) ---
 const runScrape = async ({
   city,
   keyword,
@@ -228,9 +242,7 @@ const runScrape = async ({
     let searchPoints = [{ ...cityCoords,
       area: city
     }];
-
     if (gridSearchEnabled && areas.length === 0) {
-      log(`Grid search enabled. Generating ${GRID_POINTS} points around ${city}.`);
       const grid = generateGrid(cityCoords.lat, cityCoords.lng, radius, GRID_POINTS);
       searchPoints = grid.map(p => ({
         lat: p.lat,
@@ -238,7 +250,6 @@ const runScrape = async ({
         area: "grid_point"
       }));
     } else if (areas.length > 0) {
-      log(`Scraping specific areas: ${areas.join(", ")}`);
       searchPoints = await Promise.all(areas.map(async (area) => {
         const coords = await getCityCoordinates(`${area}, ${city}`);
         return { ...coords,
@@ -249,7 +260,6 @@ const runScrape = async ({
 
     const allResults = new Map();
     const retryLogs = [];
-
     for (const point of searchPoints) {
       let nextPageToken = null;
       do {
@@ -273,10 +283,7 @@ const runScrape = async ({
             }
           }
           nextPageToken = data.next_page_token;
-          if (nextPageToken) {
-            log(`Found next page token, waiting 2 seconds before next request...`);
-            await new Promise(resolve => setTimeout(resolve, 2000));
-          }
+          if (nextPageToken) await new Promise(resolve => setTimeout(resolve, 2000));
         } catch (error) {
           log(`ERROR during nearby search for point ${point.lat},${point.lng}: ${error.message}`);
           retryLogs.push({
@@ -289,32 +296,37 @@ const runScrape = async ({
       } while (nextPageToken);
     }
 
+    // --- BATCH PROCESSING LOGIC ---
+    const placesToScrape = Array.from(allResults.values());
+    const batchSize = parseInt(MAX_CONCURRENT_SCRAPES, 10) || 5;
     const detailedResults = [];
-    const enrichmentPromises = [];
-    for (const place of allResults.values()) {
-        enrichmentPromises.push((async () => {
-            try {
-                const details = await getPlaceDetails(place.place_id);
-                const fallback_data = await buildEnrichment(browser, {
-                    website: details?.website,
-                    mapsUrl: details?.url
-                });
-                detailedResults.push({ ...place,
-                    ...details,
-                    fallback_data
-                });
-            } catch (error) {
-                log(`ERROR fetching details for place_id ${place.place_id}: ${error.message}`);
-                retryLogs.push({
-                    place_id: place.place_id,
-                    error: error.message,
-                    timestamp: new Date().toISOString()
-                });
-            }
-        })());
-    }
+    log(`Found ${placesToScrape.length} unique places. Starting enrichment in batches of ${batchSize}.`);
 
-    await Promise.all(enrichmentPromises);
+    for (let i = 0; i < placesToScrape.length; i += batchSize) {
+      const batch = placesToScrape.slice(i, i + batchSize);
+      log(`Processing batch ${i / batchSize + 1}...`);
+      const batchPromises = batch.map(place => (async () => {
+        try {
+          const details = await getPlaceDetails(place.place_id);
+          const fallback_data = await buildEnrichment(browser, {
+            website: details?.website,
+            mapsUrl: details?.url
+          });
+          detailedResults.push({ ...place,
+            ...details,
+            fallback_data
+          });
+        } catch (error) {
+          log(`ERROR during enrichment for place_id ${place.place_id}: ${error.message}`);
+          retryLogs.push({
+            place_id: place.place_id,
+            error: error.message,
+            timestamp: new Date().toISOString()
+          });
+        }
+      })());
+      await Promise.all(batchPromises);
+    }
 
     return {
       total_results: detailedResults.length,
@@ -329,13 +341,10 @@ const runScrape = async ({
   }
 };
 
-
 // --- EXPRESS SERVER ---
 const app = express();
 app.use(express.json());
-
 let activeSessions = 0;
-
 app.post("/scrape", async (req, res) => {
   const {
     city,
@@ -348,16 +357,13 @@ app.post("/scrape", async (req, res) => {
       error: "Missing required fields: 'city' and 'keyword' are required."
     });
   }
-
   if (activeSessions >= MAX_CONCURRENT_SESSIONS) {
     return res.status(429).json({
       error: "Too many concurrent requests. Please try again later."
     });
   }
-
   activeSessions++;
   log(`Starting scrape job for city="${city}" keyword="${keyword}". Active sessions: ${activeSessions}`);
-
   try {
     const results = await runScrape({
       city,
